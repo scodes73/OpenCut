@@ -31,6 +31,15 @@ import { DEFAULTS } from "@/lib/timeline/defaults";
 import { getElementFontFamilies } from "@/lib/timeline/element-utils";
 import { getRaisedProjectFpsForImportedMedia } from "@/lib/project/fps";
 import type { MediaAsset } from "@/lib/media/types";
+import {
+	ProjectDeletedError,
+	projectLock,
+} from "@/core/persistence/project-lock";
+
+export type DeleteProjectsResult = {
+	confirmedIds: string[];
+	failedIds: string[];
+};
 
 export interface MigrationState {
 	isMigrating: boolean;
@@ -182,24 +191,57 @@ export class ProjectManager {
 	async saveCurrentProject(): Promise<void> {
 		if (!this.active) return;
 
-		try {
+		const projectId = this.active.metadata.id;
+		if (projectLock.isDeleted(projectId)) {
+			throw new ProjectDeletedError(projectId);
+		}
+
+		// Exclusive + recapture: rename cannot interleave mid-write with a stale name.
+		await projectLock.runExclusive(projectId, async () => {
+			if (projectLock.isDeleted(projectId)) {
+				throw new ProjectDeletedError(projectId);
+			}
+
+			const active = this.active;
+			if (!active || active.metadata.id !== projectId) {
+				return;
+			}
+
 			const scenes = this.editor.scenes.getScenes();
-			const updatedProject = {
-				...this.active,
+			const updatedProject: TProject = {
+				...active,
 				scenes,
 				metadata: {
-					...this.active.metadata,
+					...active.metadata,
 					duration: getProjectDurationFromScenes({ scenes }),
 					updatedAt: new Date(),
 				},
 			};
 
 			await storageService.saveProject({ project: updatedProject });
-			this.active = updatedProject;
-			this.updateMetadata(updatedProject);
-		} catch (error) {
-			console.error("Failed to save project:", error);
-		}
+
+			const current = this.active;
+			if (!current || current.metadata.id !== projectId) {
+				return;
+			}
+			if (projectLock.isDeleted(projectId)) {
+				return;
+			}
+
+			// Apply save-owned fields; preserve name/thumbnail from live memory.
+			this.active = {
+				...current,
+				scenes: updatedProject.scenes,
+				metadata: {
+					...current.metadata,
+					duration: updatedProject.metadata.duration,
+					updatedAt: updatedProject.metadata.updatedAt,
+					name: current.metadata.name,
+					thumbnail: current.metadata.thumbnail,
+				},
+			};
+			this.updateMetadata(this.active);
+		});
 	}
 
 	async export({ options }: { options: ExportOptions }): Promise<ExportResult> {
@@ -266,38 +308,66 @@ export class ProjectManager {
 		}
 	}
 
-	async deleteProjects({ ids }: { ids: string[] }): Promise<void> {
+	/**
+	 * Delete projects. Only confirmed ids are removed from the list.
+	 * Failures leave the project in place so the UI can keep the dialog open.
+	 */
+	async deleteProjects({
+		ids,
+	}: {
+		ids: string[];
+	}): Promise<DeleteProjectsResult> {
 		const uniqueIds = Array.from(new Set(ids));
-		if (uniqueIds.length === 0) return;
+		if (uniqueIds.length === 0) {
+			return { confirmedIds: [], failedIds: [] };
+		}
 
-		try {
-			await Promise.all(
-				uniqueIds.map((id) =>
-					Promise.all([
-						storageService.deleteProjectMedia({ projectId: id }),
-						storageService.deleteProject({ id }),
-					]),
-				),
-			);
+		const confirmedIds: string[] = [];
+		const failedIds: string[] = [];
 
-			const idSet = new Set(uniqueIds);
+		for (const id of uniqueIds) {
+			try {
+				await projectLock.runExclusive(id, async () => {
+					if (projectLock.isDeleted(id)) {
+						return;
+					}
+					// Record first so a failed delete never wipes media while the
+					// project stays listed. Tombstone before media cleanup so a late
+					// save cannot recreate the record while media is removed.
+					await storageService.deleteProject({ id });
+					projectLock.markDeleted(id);
+					try {
+						await storageService.deleteProjectMedia({ projectId: id });
+					} catch (error) {
+						console.error(
+							`Failed to clean up media for deleted project ${id}:`,
+							error,
+						);
+					}
+				});
+				confirmedIds.push(id);
+			} catch (error) {
+				console.error(`Failed to delete project ${id}:`, error);
+				failedIds.push(id);
+			}
+		}
+
+		if (confirmedIds.length > 0) {
+			const confirmedSet = new Set(confirmedIds);
 			this.savedProjects = this.savedProjects.filter(
-				(project) => !idSet.has(project.id),
+				(project) => !confirmedSet.has(project.id),
 			);
 
-			const shouldClearActive =
-				this.active && idSet.has(this.active.metadata.id);
-
-			if (shouldClearActive) {
+			if (this.active && confirmedSet.has(this.active.metadata.id)) {
 				this.active = null;
 				this.editor.media.clearAllAssets();
 				this.editor.scenes.clearScenes();
 			}
 
 			this.notify();
-		} catch (error) {
-			console.error("Failed to delete projects:", error);
 		}
+
+		return { confirmedIds, failedIds };
 	}
 
 	closeProject(): void {
@@ -308,6 +378,7 @@ export class ProjectManager {
 		this.editor.scenes.clearScenes();
 	}
 
+	/** Rename under the exclusive lock. Throws on failure so callers own toasts. */
 	async renameProject({
 		id,
 		name,
@@ -315,19 +386,34 @@ export class ProjectManager {
 		id: string;
 		name: string;
 	}): Promise<void> {
-		try {
-			const result = await storageService.loadProject({ id });
-			if (!result) {
-				toast.error("Project not found", {
-					description: "Please try again",
-				});
-				return;
+		if (projectLock.isDeleted(id)) {
+			throw new ProjectDeletedError(id);
+		}
+
+		await projectLock.runExclusive(id, async () => {
+			if (projectLock.isDeleted(id)) {
+				throw new ProjectDeletedError(id);
+			}
+
+			let base: TProject;
+
+			if (this.active?.metadata.id === id) {
+				base = {
+					...this.active,
+					scenes: this.editor.scenes.getScenes(),
+				};
+			} else {
+				const result = await storageService.loadProject({ id });
+				if (!result) {
+					throw new Error(`Project with id ${id} not found`);
+				}
+				base = result.project;
 			}
 
 			const updatedProject: TProject = {
-				...result.project,
+				...base,
 				metadata: {
-					...result.project.metadata,
+					...base.metadata,
 					name,
 					updatedAt: new Date(),
 				},
@@ -336,18 +422,20 @@ export class ProjectManager {
 			await storageService.saveProject({ project: updatedProject });
 
 			if (this.active?.metadata.id === id) {
-				this.active = updatedProject;
+				this.active = {
+					...this.active,
+					metadata: {
+						...this.active.metadata,
+						name,
+						updatedAt: updatedProject.metadata.updatedAt,
+					},
+				};
+				this.updateMetadata(this.active);
 				this.notify();
+			} else {
+				this.updateMetadata(updatedProject);
 			}
-
-			this.updateMetadata(updatedProject);
-		} catch (error) {
-			console.error("Failed to rename project:", error);
-			toast.error("Failed to rename project", {
-				description:
-					error instanceof Error ? error.message : "Please try again",
-			});
-		}
+		});
 	}
 
 	async duplicateProjects({ ids }: { ids: string[] }): Promise<string[]> {
