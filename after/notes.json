@@ -1,0 +1,22 @@
+{
+  "midActive": "New project",
+  "finalActive": "Race Renamed",
+  "writeLog": [
+    {
+      "name": "New project",
+      "at": 1784826307503
+    },
+    {
+      "name": "Race Renamed",
+      "at": 1784826307523
+    }
+  ],
+  "renameFail": {
+    "dialogOpen": true,
+    "toast": true
+  },
+  "deleteFail": {
+    "dialogOpen": true,
+    "toast": true
+  }
+}
