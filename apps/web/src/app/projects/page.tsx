@@ -363,7 +363,18 @@ async function deleteProjects({
 	editor: EditorCore;
 	ids: string[];
 }) {
-	await editor.project.deleteProjects({ ids });
+	const batch = await editor.project.deleteProjects({ ids });
+
+	if (batch.failedIds.length > 0) {
+		toast.error(
+			batch.failedIds.length === 1
+				? "Failed to delete project"
+				: `Failed to delete ${batch.failedIds.length} projects`,
+			{ description: "Please try again" },
+		);
+	}
+
+	return batch;
 }
 
 async function duplicateProjects({
@@ -385,12 +396,24 @@ async function renameProject({
 	id: string;
 	name: string;
 }) {
-	await editor.project.renameProject({ id, name });
+	try {
+		await editor.project.renameProject({ id, name });
+	} catch (error) {
+		toast.error("Failed to rename project", {
+			description:
+				error instanceof Error ? error.message : "Please try again",
+		});
+		throw error;
+	}
 }
 
 function ProjectActions() {
 	const editor = useEditor();
-	const { selectedProjectIds, clearSelectedProjects } = useProjectsStore();
+	const {
+		selectedProjectIds,
+		clearSelectedProjects,
+		setSelectedProjects,
+	} = useProjectsStore();
 	const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
 
 	const savedProjects = editor.project.getSavedProjects();
@@ -408,9 +431,17 @@ function ProjectActions() {
 	};
 
 	const handleDeleteConfirm = async () => {
-		await deleteProjects({ editor, ids: selectedProjectIds });
-		clearSelectedProjects();
-		setIsDeleteDialogOpen(false);
+		const batch = await deleteProjects({
+			editor,
+			ids: selectedProjectIds,
+		});
+
+		// Keep only failed IDs selected so the user can retry.
+		setSelectedProjects({ projectIds: batch.failedIds });
+
+		if (batch.failedIds.length === 0) {
+			setIsDeleteDialogOpen(false);
+		}
 	};
 
 	const actionHandlers: Record<string, () => void> = {
@@ -557,8 +588,11 @@ function ProjectItem({
 	const handleDeleteClick = () => setIsDeleteDialogOpen(true);
 	const handleInfoClick = () => setIsInfoDialogOpen(true);
 	const handleDeleteConfirm = async () => {
-		await deleteProjects({ editor, ids: [project.id] });
-		setIsDeleteDialogOpen(false);
+		const batch = await deleteProjects({ editor, ids: [project.id] });
+		// Close only when the project record was confirmed deleted.
+		if (batch.confirmedIds.includes(project.id)) {
+			setIsDeleteDialogOpen(false);
+		}
 	};
 
 	const handleCheckboxChange = ({
@@ -737,8 +771,12 @@ function ProjectItem({
 				onOpenChange={setIsRenameDialogOpen}
 				projectName={project.name}
 				onConfirm={async (newName) => {
-					await renameProject({ editor, id: project.id, name: newName });
-					setIsRenameDialogOpen(false);
+					try {
+						await renameProject({ editor, id: project.id, name: newName });
+						setIsRenameDialogOpen(false);
+					} catch {
+						// Toast is owned by renameProject; keep the dialog open for retry.
+					}
 				}}
 			/>
 

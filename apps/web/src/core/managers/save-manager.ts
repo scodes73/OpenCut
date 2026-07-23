@@ -1,4 +1,8 @@
 import type { EditorCore } from "@/core";
+import {
+	ProjectDeletedError,
+	projectLock,
+} from "@/core/persistence/project-lock";
 
 type SaveManagerOptions = {
 	debounceMs?: number;
@@ -53,6 +57,12 @@ export class SaveManager {
 
 	markDirty({ force = false }: { force?: boolean } = {}): void {
 		if (this.isPaused && !force) return;
+
+		const active = this.editor.project.getActiveOrNull();
+		if (active && projectLock.isDeleted(active.metadata.id)) {
+			return;
+		}
+
 		this.hasPendingSave = true;
 		this.queueSave();
 	}
@@ -80,8 +90,15 @@ export class SaveManager {
 		if (this.isSaving) return;
 		if (!this.hasPendingSave) return;
 
-		const activeProject = this.editor.project.getActive();
-		if (!activeProject) return;
+		const activeProject = this.editor.project.getActiveOrNull();
+		if (!activeProject) {
+			this.hasPendingSave = false;
+			return;
+		}
+		if (projectLock.isDeleted(activeProject.metadata.id)) {
+			this.hasPendingSave = false;
+			return;
+		}
 		if (this.editor.project.getIsLoading()) return;
 		if (this.editor.project.getMigrationState().isMigrating) return;
 
@@ -91,6 +108,11 @@ export class SaveManager {
 
 		try {
 			await this.editor.project.saveCurrentProject();
+		} catch (error) {
+			if (!(error instanceof ProjectDeletedError)) {
+				this.hasPendingSave = true;
+				console.error("Failed to save project:", error);
+			}
 		} finally {
 			this.isSaving = false;
 			if (this.hasPendingSave) {

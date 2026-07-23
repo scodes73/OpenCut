@@ -75,13 +75,12 @@ function ProjectDropdown() {
 					id: activeProject.metadata.id,
 					name: newName.trim(),
 				});
+				setOpenDialog(null);
 			} catch (error) {
 				toast.error("Failed to rename project", {
 					description:
 						error instanceof Error ? error.message : "Please try again",
 				});
-			} finally {
-				setOpenDialog(null);
 			}
 		}
 	};
@@ -89,17 +88,22 @@ function ProjectDropdown() {
 	const handleDeleteProject = async () => {
 		if (activeProject) {
 			try {
-				await editor.project.deleteProjects({
+				const { confirmedIds } = await editor.project.deleteProjects({
 					ids: [activeProject.metadata.id],
 				});
-				router.push("/projects");
+				if (confirmedIds.includes(activeProject.metadata.id)) {
+					setOpenDialog(null);
+					router.push("/projects");
+					return;
+				}
+				toast.error("Failed to delete project", {
+					description: "Please try again",
+				});
 			} catch (error) {
 				toast.error("Failed to delete project", {
 					description:
 						error instanceof Error ? error.message : "Please try again",
 				});
-			} finally {
-				setOpenDialog(null);
 			}
 		}
 	};
@@ -203,6 +207,9 @@ function EditableProjectName() {
 					name: newName,
 				});
 			} catch (error) {
+				if (inputRef.current) {
+					inputRef.current.value = originalNameRef.current;
+				}
 				toast.error("Failed to rename project", {
 					description:
 						error instanceof Error ? error.message : "Please try again",

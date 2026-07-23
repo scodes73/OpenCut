@@ -388,10 +388,9 @@ class StorageService {
 		const { mediaMetadataAdapter, mediaAssetsAdapter } =
 			this.getProjectMediaAdapters({ projectId });
 
-		await Promise.all([
-			mediaMetadataAdapter.clear(),
-			mediaAssetsAdapter.clear(),
-		]);
+		// Bytes then metadata so a partial failure is easier to reason about.
+		await mediaAssetsAdapter.clear();
+		await mediaMetadataAdapter.clear();
 	}
 
 	async clearAllData(): Promise<void> {
